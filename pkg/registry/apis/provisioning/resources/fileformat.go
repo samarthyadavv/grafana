@@ -11,7 +11,9 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/apimachinery/pkg/runtime/serializer/yaml"
+	k8syaml "k8s.io/apimachinery/pkg/util/yaml"
+
+	"go.yaml.in/yaml/v3"
 
 	"github.com/grafana/grafana-app-sdk/logging"
 	dashboard "github.com/grafana/grafana/apps/dashboard/pkg/apis/dashboard/v0alpha1"
@@ -143,8 +145,14 @@ func DecodeYAMLObject(input io.Reader) (*unstructured.Unstructured, *schema.Grou
 	// Strip BOMs before decoding YAML
 	data = util.StripBOMFromBytes(data)
 
-	obj, gvk, err := yaml.NewDecodingSerializer(unstructured.UnstructuredJSONScheme).
-		Decode(data, nil, nil)
+	// Convert YAML using YAML 1.2 (yaml/v3) so bare keys/values like y, Y, n, N, yes, no, on, off
+	// remain strings rather than being coerced to booleans as in YAML 1.1.
+	jsonData, err := yamlToJSON(data)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	obj, gvk, err := unstructured.UnstructuredJSONScheme.Decode(jsonData, nil, nil)
 	if err != nil {
 		return nil, gvk, err
 	}
@@ -172,4 +180,40 @@ func DecodeYAMLObject(input io.Reader) (*unstructured.Unstructured, *schema.Grou
 	}
 	unstructuredMap = strippedMap
 	return &unstructured.Unstructured{Object: unstructuredMap}, gvk, err
+}
+
+func yamlToJSON(data []byte) ([]byte, error) {
+	if k8syaml.IsJSONBuffer(data) {
+		return data, nil
+	}
+
+	var raw any
+	if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+
+	return json.Marshal(normalizeYAMLKeys(raw))
+}
+
+func normalizeYAMLKeys(v any) any {
+	switch x := v.(type) {
+	case map[string]any:
+		for k, val := range x {
+			x[k] = normalizeYAMLKeys(val)
+		}
+		return x
+	case map[any]any:
+		res := make(map[string]any, len(x))
+		for k, val := range x {
+			res[fmt.Sprint(k)] = normalizeYAMLKeys(val)
+		}
+		return res
+	case []any:
+		for i, val := range x {
+			x[i] = normalizeYAMLKeys(val)
+		}
+		return x
+	default:
+		return v
+	}
 }
